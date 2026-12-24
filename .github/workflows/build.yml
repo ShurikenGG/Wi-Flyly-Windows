@@ -1,0 +1,36 @@
+name: Build Wi-Flyly Windows
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust Stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Unit Tests
+        run: cargo test --verbose
+
+      - name: Build Release Executable
+        run: cargo build --release
+
+      - name: Verify Binary Size
+        shell: pwsh
+        run: |
+          $size = (Get-Item "target\release\wiflyly.exe").Length / 1MB
+          Write-Host ("Executable size: {0:N2} MB" -f $size)
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wi-Flyly-Windows-x64
+          path: target/release/wiflyly.exe
