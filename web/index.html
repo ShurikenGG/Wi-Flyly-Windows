@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wi-Flyly Web Portal</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0f1115; color: #f1f5f9; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+  .card { background: #181b22; border: 1px solid #2a2f3a; border-radius: 12px; padding: 1.25rem; margin-bottom: 1rem; }
+  button { background: #3b82f6; color: white; border: none; padding: 0.6rem 1rem; border-radius: 8px; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: 0.5; }
+  input, textarea { width: 100%; box-sizing: border-box; background: #0f1115; color: #f1f5f9; border: 1px solid #2a2f3a; border-radius: 8px; padding: 0.6rem; margin: 0.5rem 0; }
+  .row { display: flex; justify-content: space-between; align-items: center; padding: 0.5rem 0; border-bottom: 1px solid #2a2f3a; }
+  .warn { color: #fbbf24; font-size: 0.85rem; }
+</style>
+</head>
+<body>
+  <h2>Wi-Flyly Local Portal</h2>
+  <p class="warn">Unencrypted local HTTP session. Use only on trusted Wi-Fi networks.</p>
+
+  <div id="authCard" class="card">
+    <h3>Unlock Session</h3>
+    <input id="pinInput" placeholder="Enter 6-digit code shown on host" maxlength="6">
+    <button onclick="loginWithCode()">Connect</button>
+  </div>
+
+  <div id="mainApp" style="display:none">
+    <div class="card">
+      <h3>Send Files to Host</h3>
+      <input type="file" id="filePicker" multiple>
+      <button onclick="uploadFiles()">Upload Selected</button>
+      <p id="uploadStatus"></p>
+    </div>
+
+    <div class="card">
+      <h3>Files Shared by Host</h3>
+      <div id="fileList">Loading...</div>
+    </div>
+
+    <div class="card">
+      <h3>Clipboard Sync</h3>
+      <textarea id="clipBox" rows="3" placeholder="Paste text or link..."></textarea>
+      <button onclick="sendClip()">Send to Host</button>
+      <button onclick="pullClip()">Fetch from Host</button>
+    </div>
+  </div>
+
+<script>
+async function init() {
+  const hashToken = location.hash.replace('#', '').trim();
+  if (hashToken) {
+    const res = await fetch('/web/session', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({token: hashToken})
+    });
+    if (res.ok) { history.replaceState(null, '', '/'); showMain(); }
+  }
+}
+async function loginWithCode() {
+  const code = document.getElementById('pinInput').value.trim();
+  const res = await fetch('/web/session', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({code})
+  });
+  if (res.ok) showMain(); else alert('Invalid code');
+}
+function showMain() {
+  document.getElementById('authCard').style.display = 'none';
+  document.getElementById('mainApp').style.display = 'block';
+  refreshFiles();
+}
+async function refreshFiles() {
+  const res = await fetch('/web/files');
+  if (!res.ok) return;
+  const files = await res.json();
+  const el = document.getElementById('fileList');
+  el.innerHTML = files.length ? '' : '<p>No files shared by host yet.</p>';
+  files.forEach(f => {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.innerHTML = `<span>${f.name} (${(f.size/1048576).toFixed(2)} MB)</span><a href="/web/files/${f.id}"><button>Download</button></a>`;
+    el.appendChild(row);
+  });
+}
+async function uploadFiles() {
+  const files = document.getElementById('filePicker').files;
+  const status = document.getElementById('uploadStatus');
+  for (const f of files) {
+    status.textContent = `Hashing & uploading ${f.name}...`;
+    const buf = await f.arrayBuffer();
+    const digest = await crypto.subtle.digest('SHA-256', buf);
+    const sha256 = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+    const offer = await fetch('/web/uploads', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name: f.name, size: f.size, mime: f.type})
+    }).then(r => r.json());
+    await fetch(`/web/uploads/${offer.id}?offset=0`, { method: 'PUT', body: buf });
+    await fetch(`/web/uploads/${offer.id}/complete`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({sha256})
+    });
+  }
+  status.textContent = 'Upload complete!';
+}
+async function sendClip() {
+  const text = document.getElementById('clipBox').value;
+  await fetch('/web/clipboard', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text}) });
+  alert('Sent!');
+}
+async function pullClip() {
+  const data = await fetch('/web/clipboard').then(r => r.json());
+  document.getElementById('clipBox').value = data.text || '';
+}
+init();
+</script>
+</body>
+</html>
