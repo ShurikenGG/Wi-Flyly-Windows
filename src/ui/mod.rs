@@ -107,11 +107,17 @@ impl eframe::App for WiFlylyUiApp {
                         ui.heading(&prompt.sas_code);
                         ui.add_space(8.0);
 
-                        let trust = self
+                        let mut trust = *self
                             .incoming_trust_checks
                             .entry(prompt.pair_id.clone())
                             .or_insert(true);
-                        ui.checkbox(trust, "Trust this device for future transfers");
+                        if ui
+                            .checkbox(&mut trust, "Trust this device for future transfers")
+                            .changed()
+                        {
+                            self.incoming_trust_checks
+                                .insert(prompt.pair_id.clone(), trust);
+                        }
                         ui.add_space(8.0);
 
                         ui.horizontal(|ui| {
@@ -119,7 +125,7 @@ impl eframe::App for WiFlylyUiApp {
                                 let _ = send_ipc_request(&IpcRequest::ResolveIncomingPair {
                                     pair_id: prompt.pair_id.clone(),
                                     accepted: true,
-                                    trust: *trust,
+                                    trust,
                                 });
                                 self.refresh_snapshot();
                             }
