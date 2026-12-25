@@ -8,27 +8,39 @@ use std::time::{Duration, Instant};
 
 const PAIR_LIFETIME: Duration = Duration::from_secs(120);
 
+/// Decode a base64url (no padding) value into the raw bytes that the protocol
+/// hashes. Android hashes the raw 32-byte digests, never their base64 text.
+pub fn b64_decode(text: &str) -> Result<Vec<u8>, String> {
+    URL_SAFE_NO_PAD
+        .decode(text)
+        .map_err(|e| format!("Invalid base64url value {text:?}: {e}"))
+}
+
 pub fn generate_nonce() -> String {
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub fn compute_commitment(fp_a: &str, nonce_a: &str) -> String {
+/// `fp_a` and `nonce_a` are the raw 32-byte values, not their base64 text.
+/// Must stay byte-identical to `Protocol::commitment` on Android.
+pub fn compute_commitment(fp_a: &[u8], nonce_a: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"wf-commit");
-    hasher.update(fp_a.as_bytes());
-    hasher.update(nonce_a.as_bytes());
+    hasher.update(fp_a);
+    hasher.update(nonce_a);
     URL_SAFE_NO_PAD.encode(hasher.finalize())
 }
 
-pub fn compute_sas_code(fp_a: &str, fp_b: &str, nonce_a: &str, nonce_b: &str) -> String {
+/// All four arguments are raw 32-byte values. Must stay byte-identical to
+/// `Protocol::sasCode` on Android (big-endian first four bytes, mod 10000).
+pub fn compute_sas_code(fp_a: &[u8], fp_b: &[u8], nonce_a: &[u8], nonce_b: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"wf-sas");
-    hasher.update(fp_a.as_bytes());
-    hasher.update(fp_b.as_bytes());
-    hasher.update(nonce_a.as_bytes());
-    hasher.update(nonce_b.as_bytes());
+    hasher.update(fp_a);
+    hasher.update(fp_b);
+    hasher.update(nonce_a);
+    hasher.update(nonce_b);
     let digest = hasher.finalize();
     let val = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 10_000;
     format!("{val:04}")
@@ -124,11 +136,18 @@ impl PairingManager {
             sessions.remove(pair_id);
             return Err("Pairing expired".into());
         }
-        if compute_commitment(&session.peer_id, nonce_a) != session.commit_a {
+        let fp_a = b64_decode(&session.peer_id)?;
+        let n_a = b64_decode(nonce_a)?;
+        if compute_commitment(&fp_a, &n_a) != session.commit_a {
             sessions.remove(pair_id);
             return Err("Commitment verification failed".into());
         }
-        let code = compute_sas_code(&session.peer_id, own_fp, nonce_a, &session.nonce_b);
+        let code = compute_sas_code(
+            &fp_a,
+            &b64_decode(own_fp)?,
+            &n_a,
+            &b64_decode(&session.nonce_b)?,
+        );
         session.sas_code = Some(code.clone());
         Ok(code)
     }

@@ -1,6 +1,6 @@
 use crate::history::{HistoryEntry, HistoryStore};
 use crate::identity::DeviceIdentity;
-use crate::pairing::{compute_commitment, compute_sas_code, generate_nonce};
+use crate::pairing::{b64_decode, compute_commitment, compute_sas_code, generate_nonce};
 use crate::protocol::{
     ClipboardPayload, FileCompleteRequest, PairConfirmRequest, PairConfirmResponse,
     PairRevealRequest, PairStartRequest, PairStartResponse, TransferFileMeta,
@@ -153,7 +153,8 @@ impl PeerClient {
         own_name: String,
     ) -> Result<(String, String), String> {
         let nonce_a = generate_nonce();
-        let commit = compute_commitment(&self.identity.device_id, &nonce_a);
+        let fp_a = b64_decode(&self.identity.device_id)?;
+        let commit = compute_commitment(&fp_a, &b64_decode(&nonce_a)?);
 
         let (_, start_resp): (u16, PairStartResponse) = self
             .send_json(
@@ -187,10 +188,10 @@ impl PeerClient {
         }
 
         let code = compute_sas_code(
-            &self.identity.device_id,
-            &peer_id,
-            &nonce_a,
-            &start_resp.nonce_b,
+            &fp_a,
+            &b64_decode(&peer_id)?,
+            &b64_decode(&nonce_a)?,
+            &b64_decode(&start_resp.nonce_b)?,
         );
         Ok((start_resp.pair_id, code))
     }
