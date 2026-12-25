@@ -15,7 +15,7 @@ http-body-util = "0.1"
 
 # TLS & Cryptography (Pure Rust - zero OpenSSL bloat)
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "x509-parser"] }
 x509-parser = "0.17"
 sha2 = "0.10"
@@ -40,7 +40,6 @@ egui = "0.31"
 tray-icon = "0.19"
 rfd = "0.15"
 arboard = "3.4"
-qrcode = { version = "0.14", default-features = false }
 dirs = "6.0"
 
 # Windows APIs (DPAPI, Named Pipes, Shell, Registry)
