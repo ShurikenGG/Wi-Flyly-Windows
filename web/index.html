@@ -54,8 +54,10 @@ async function init() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({token: hashToken})
     });
-    if (res.ok) { history.replaceState(null, '', '/'); showMain(); }
+    if (res.ok) { history.replaceState(null, '', '/'); showMain(); return; }
   }
+  // Already signed in (for example after a page reload).
+  if ((await fetch('/web/files')).ok) showMain();
 }
 async function loginWithCode() {
   const code = document.getElementById('pinInput').value.trim();
@@ -80,40 +82,50 @@ async function refreshFiles() {
   files.forEach(f => {
     const row = document.createElement('div');
     row.className = 'row';
-    row.innerHTML = `<span>${f.name} (${(f.size/1048576).toFixed(2)} MB)</span><a href="/web/files/${f.id}"><button>Download</button></a>`;
+    const label = document.createElement('span');
+    label.textContent = `${f.name} (${(f.size/1048576).toFixed(2)} MB)`;
+    const link = document.createElement('a');
+    link.href = `/web/files/${f.id}`;
+    link.innerHTML = '<button>Download</button>';
+    row.append(label, link);
     el.appendChild(row);
   });
+}
+async function postJson(url, data) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(data)
+  });
+  if (!res.ok) throw new Error(`Request failed (${res.status})`);
+  return res;
 }
 async function uploadFiles() {
   const files = document.getElementById('filePicker').files;
   const status = document.getElementById('uploadStatus');
-  for (const f of files) {
-    status.textContent = `Hashing & uploading ${f.name}...`;
-    const buf = await f.arrayBuffer();
-    const digest = await crypto.subtle.digest('SHA-256', buf);
-    const sha256 = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
-    const offer = await fetch('/web/uploads', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({name: f.name, size: f.size, mime: f.type})
-    }).then(r => r.json());
-    await fetch(`/web/uploads/${offer.id}?offset=0`, { method: 'PUT', body: buf });
-    await fetch(`/web/uploads/${offer.id}/complete`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({sha256})
-    });
+  try {
+    for (const f of files) {
+      status.textContent = `Uploading ${f.name}...`;
+      const offer = await (await postJson('/web/uploads', {name: f.name, size: f.size, mime: f.type || null})).json();
+      // The browser streams the file itself, so large files are fine.
+      const put = await fetch(`/web/uploads/${offer.id}?offset=0`, { method: 'PUT', body: f });
+      if (!put.ok) throw new Error(`Upload failed (${put.status})`);
+      await postJson(`/web/uploads/${offer.id}/complete`, {});
+    }
+    status.textContent = files.length ? 'Upload complete!' : 'Choose a file first.';
+  } catch (e) {
+    status.textContent = e.message;
   }
-  status.textContent = 'Upload complete!';
 }
 async function sendClip() {
   const text = document.getElementById('clipBox').value;
-  await fetch('/web/clipboard', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text}) });
-  alert('Sent!');
+  try { await postJson('/web/clipboard', {text}); alert('Sent!'); }
+  catch (e) { alert(e.message); }
 }
 async function pullClip() {
-  const data = await fetch('/web/clipboard').then(r => r.json());
-  document.getElementById('clipBox').value = data.text || '';
+  const res = await fetch('/web/clipboard');
+  if (!res.ok) { alert(`Request failed (${res.status})`); return; }
+  document.getElementById('clipBox').value = (await res.json()).text || '';
 }
 init();
 </script>
