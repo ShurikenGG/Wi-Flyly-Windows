@@ -9,7 +9,7 @@ use crate::protocol::{
 use crate::storage::hash_prefix;
 use crate::transfer::{now_ms, OutgoingTransferSession, TransferManager};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, StreamBody};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Frame;
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
@@ -383,7 +383,7 @@ impl PeerClient {
             let _ = conn.await;
         });
 
-        let (tx, mut rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(4);
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(4);
         let path_clone = local_path.clone();
         let transfers_clone = self.transfers.clone();
         let tid_clone = transfer_id.to_string();
@@ -422,8 +422,7 @@ impl PeerClient {
             Ok(hex::encode(hasher.finalize()))
         });
 
-        let stream = futures_stream_from_mpsc(rx);
-        let body = StreamBody::new(stream);
+        let body = MpscFrameBody { rx };
         let uri = format!("/v1/transfers/{transfer_id}/files/{file_id}?offset={offset}");
 
         let req = Request::builder()
@@ -448,17 +447,11 @@ impl PeerClient {
     }
 }
 
-struct MpscFrameStream {
+struct MpscFrameBody {
     rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>,
 }
 
-fn futures_stream_from_mpsc(
-    rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>,
-) -> MpscFrameStream {
-    MpscFrameStream { rx }
-}
-
-impl hyper::body::Body for MpscFrameStream {
+impl hyper::body::Body for MpscFrameBody {
     type Data = Bytes;
     type Error = Infallible;
 
