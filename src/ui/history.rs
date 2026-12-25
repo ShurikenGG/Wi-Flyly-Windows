@@ -36,6 +36,10 @@ pub fn render(app: &mut WiFlylyUiApp, ui: &mut egui::Ui, snap: &CoreStateSnapsho
                         ));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !item.success {
+                            ui.colored_label(egui::Color32::LIGHT_RED, "Failed");
+                            return;
+                        }
                         if ui.button("Open File").clicked() {
                             let _ = std::process::Command::new("explorer")
                                 .arg(&item.saved_path)

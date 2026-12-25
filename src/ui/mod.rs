@@ -4,9 +4,12 @@ pub mod settings;
 pub mod theme;
 pub mod transfers;
 
-use crate::ipc::{send_ipc_request, CoreStateSnapshot, IpcRequest, IpcResponse};
+use crate::ipc::{
+    send_ipc_command, send_ipc_request, CoreStateSnapshot, IpcRequest, IpcResponse,
+};
 use eframe::egui;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -17,6 +20,16 @@ pub enum NavTab {
     Settings,
 }
 
+/// Result of a request that ran on a background thread.
+pub enum UiEvent {
+    Banner(String),
+    PairStarted {
+        peer_id: String,
+        peer_name: String,
+        sas_code: String,
+    },
+}
+
 pub struct WiFlylyUiApp {
     pub tab: NavTab,
     pub snapshot: Option<CoreStateSnapshot>,
@@ -24,7 +37,8 @@ pub struct WiFlylyUiApp {
     pub status_banner: String,
     pub outgoing_pair_modal: Option<(String, String, String, bool)>, // (peer_id, peer_name, sas_code, trust)
     pub incoming_trust_checks: std::collections::HashMap<String, bool>,
-    pub manual_ip_input: String,
+    events_tx: mpsc::Sender<UiEvent>,
+    events_rx: mpsc::Receiver<UiEvent>,
     pub drop_mini_mode: bool,
     pub edit_device_name: String,
     pub name_initialized: bool,
@@ -32,14 +46,16 @@ pub struct WiFlylyUiApp {
 
 impl Default for WiFlylyUiApp {
     fn default() -> Self {
+        let (events_tx, events_rx) = mpsc::channel();
         Self {
+            events_tx,
+            events_rx,
             tab: NavTab::Devices,
             snapshot: None,
             last_poll: Instant::now() - Duration::from_secs(5),
             status_banner: String::new(),
             outgoing_pair_modal: None,
             incoming_trust_checks: std::collections::HashMap::new(),
-            manual_ip_input: String::new(),
             drop_mini_mode: false,
             edit_device_name: String::new(),
             name_initialized: false,
@@ -57,6 +73,31 @@ impl WiFlylyUiApp {
             self.snapshot = Some(snap);
         }
         self.last_poll = Instant::now();
+    }
+
+    /// Runs slow work off the UI thread so the window never freezes.
+    pub fn run_in_background(&self, job: impl FnOnce() -> UiEvent + Send + 'static) {
+        let tx = self.events_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+        });
+    }
+
+    fn handle_events(&mut self) {
+        while let Ok(event) = self.events_rx.try_recv() {
+            match event {
+                UiEvent::Banner(text) => self.status_banner = text,
+                UiEvent::PairStarted {
+                    peer_id,
+                    peer_name,
+                    sas_code,
+                } => {
+                    self.status_banner.clear();
+                    self.outgoing_pair_modal = Some((peer_id, peer_name, sas_code, true));
+                }
+            }
+            self.refresh_snapshot();
+        }
     }
 
     pub fn collect_dropped_paths(ctx: &egui::Context) -> Vec<PathBuf> {
@@ -77,6 +118,7 @@ impl eframe::App for WiFlylyUiApp {
         if self.last_poll.elapsed() >= Duration::from_millis(500) {
             self.refresh_snapshot();
         }
+        self.handle_events();
         ctx.request_repaint_after(Duration::from_millis(500));
 
         if let Some(snap) = &self.snapshot {
@@ -160,14 +202,19 @@ impl eframe::App for WiFlylyUiApp {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Codes Match").clicked() {
-                            match send_ipc_request(&IpcRequest::ConfirmOutgoingPair {
+                            self.status_banner = format!("Waiting for {peer_name} to accept...");
+                            let request = IpcRequest::ConfirmOutgoingPair {
                                 peer_id: peer_id.clone(),
                                 pair_id: String::new(),
                                 trust,
-                            }) {
-                                Ok(_) => self.status_banner = format!("Paired with {peer_name}"),
-                                Err(e) => self.status_banner = e,
-                            }
+                            };
+                            let name = peer_name.clone();
+                            self.run_in_background(move || {
+                                UiEvent::Banner(match send_ipc_command(&request) {
+                                    Ok(_) => format!("Paired with {name}"),
+                                    Err(e) => e,
+                                })
+                            });
                             close_modal = true;
                         }
                         if ui.button("Cancel").clicked() {

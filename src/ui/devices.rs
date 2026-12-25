@@ -1,5 +1,7 @@
-use super::WiFlylyUiApp;
-use crate::ipc::{send_ipc_request, CoreStateSnapshot, IpcRequest, IpcResponse};
+use super::{UiEvent, WiFlylyUiApp};
+use crate::ipc::{
+    send_ipc_command, send_ipc_request, CoreStateSnapshot, IpcRequest, IpcResponse,
+};
 use eframe::egui;
 
 pub fn render(app: &mut WiFlylyUiApp, ui: &mut egui::Ui, snap: &CoreStateSnapshot) {
@@ -64,7 +66,7 @@ pub fn render(app: &mut WiFlylyUiApp, ui: &mut egui::Ui, snap: &CoreStateSnapsho
                                 snap.staged_send_paths.clone()
                             };
                             if !paths.is_empty() {
-                                match send_ipc_request(&IpcRequest::SendFiles {
+                                match send_ipc_command(&IpcRequest::SendFiles {
                                     peer_id: peer.id.clone(),
                                     paths,
                                 }) {
@@ -78,23 +80,37 @@ pub fn render(app: &mut WiFlylyUiApp, ui: &mut egui::Ui, snap: &CoreStateSnapsho
                         }
 
                         if ui.button("Send Clipboard").clicked() {
-                            match send_ipc_request(&IpcRequest::SendClipboard {
+                            let request = IpcRequest::SendClipboard {
                                 peer_id: peer.id.clone(),
-                            }) {
-                                Ok(_) => app.status_banner = format!("Clipboard sent to {}", peer.name),
-                                Err(e) => app.status_banner = e,
-                            }
+                            };
+                            let name = peer.name.clone();
+                            app.run_in_background(move || {
+                                UiEvent::Banner(match send_ipc_command(&request) {
+                                    Ok(_) => format!("Clipboard sent to {name}"),
+                                    Err(e) => e,
+                                })
+                            });
                         }
 
                         if !peer.trusted && ui.button("Pair").clicked() {
-                            if let Ok(IpcResponse::PairInitiated { pair_id: _, sas_code }) =
-                                send_ipc_request(&IpcRequest::InitiatePair {
-                                    peer_id: peer.id.clone(),
-                                })
-                            {
-                                app.outgoing_pair_modal =
-                                    Some((peer.id.clone(), peer.name.clone(), sas_code, true));
-                            }
+                            app.status_banner = format!("Contacting {}...", peer.name);
+                            let peer_id = peer.id.clone();
+                            let peer_name = peer.name.clone();
+                            app.run_in_background(move || {
+                                match send_ipc_command(&IpcRequest::InitiatePair {
+                                    peer_id: peer_id.clone(),
+                                }) {
+                                    Ok(IpcResponse::PairInitiated { sas_code, .. }) => {
+                                        UiEvent::PairStarted {
+                                            peer_id,
+                                            peer_name,
+                                            sas_code,
+                                        }
+                                    }
+                                    Ok(_) => UiEvent::Banner("Unexpected reply".into()),
+                                    Err(e) => UiEvent::Banner(e),
+                                }
+                            });
                         }
                     });
                 });
@@ -109,10 +125,12 @@ pub fn render(app: &mut WiFlylyUiApp, ui: &mut egui::Ui, snap: &CoreStateSnapsho
     if !snap.portal.active {
         if ui.button("Start Local Web Portal").clicked() {
             let paths = rfd::FileDialog::new().pick_files().unwrap_or_default();
-            let _ = send_ipc_request(&IpcRequest::TogglePortal {
+            if let Err(e) = send_ipc_command(&IpcRequest::TogglePortal {
                 enable: true,
                 share_paths: paths,
-            });
+            }) {
+                app.status_banner = e;
+            }
             app.refresh_snapshot();
         }
     } else {
