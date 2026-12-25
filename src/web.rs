@@ -1,27 +1,33 @@
 use crate::clipboard::ClipboardGuard;
+use crate::client::ChannelBody;
 use crate::config::AppConfig;
+use crate::history::{HistoryEntry, HistoryStore};
 use crate::storage::{
     cleanup_part_file, finalize_part_file, hash_prefix, part_paths, resolve_destination_path,
     sanitize_relative_path,
 };
-use crate::transfer::{open_part_for_offset, write_all_to_part};
+use crate::transfer::{now_ms, open_part_for_offset, write_all_to_part};
+use bytes::Bytes;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
+use hyper::body::Frame;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::convert::Infallible;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 const PORTAL_HTML: &str = include_str!("../web/index.html");
 
@@ -44,7 +50,17 @@ pub struct PortalStatus {
 pub struct WebPortalManager {
     config: Arc<RwLock<AppConfig>>,
     clipboard: Arc<ClipboardGuard>,
+    history: Arc<HistoryStore>,
     inner: RwLock<Option<ActivePortal>>,
+}
+
+#[derive(Clone)]
+struct Upload {
+    part_path: PathBuf,
+    journal_path: PathBuf,
+    rel_path: PathBuf,
+    mime: String,
+    size: u64,
 }
 
 struct ActivePortal {
@@ -53,17 +69,22 @@ struct ActivePortal {
     pin_code: String,
     cookies: HashSet<String>,
     shared_files: Vec<SharedWebFile>,
-    uploads: HashMap<String, (PathBuf, PathBuf, PathBuf, u64)>,
+    uploads: HashMap<String, Upload>,
     last_activity: Instant,
     failed_attempts: HashMap<IpAddr, u32>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl WebPortalManager {
-    pub fn new(config: Arc<RwLock<AppConfig>>, clipboard: Arc<ClipboardGuard>) -> Arc<Self> {
+    pub fn new(
+        config: Arc<RwLock<AppConfig>>,
+        clipboard: Arc<ClipboardGuard>,
+        history: Arc<HistoryStore>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
             clipboard,
+            history,
             inner: RwLock::new(None),
         })
     }
@@ -90,7 +111,7 @@ impl WebPortalManager {
             p.shared_files = paths
                 .into_iter()
                 .filter_map(|path| {
-                    let meta = std::fs::metadata(&path).ok()?;
+                    let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
                     let name = path.file_name()?.to_string_lossy().to_string();
                     Some(SharedWebFile {
                         id: uuid::Uuid::new_v4().to_string(),
@@ -170,7 +191,8 @@ impl WebPortalManager {
         });
 
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
+            let service = app.into_make_service_with_connect_info::<SocketAddr>();
+            let _ = axum::serve(listener, service)
                 .with_graceful_shutdown(async {
                     let _ = rx.await;
                 })
@@ -219,13 +241,20 @@ struct SessionReq {
     code: Option<String>,
 }
 
-async fn web_session(State(mgr): State<Arc<WebPortalManager>>, Json(req): Json<SessionReq>) -> Response {
+async fn web_session(
+    State(mgr): State<Arc<WebPortalManager>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    Json(req): Json<SessionReq>,
+) -> Response {
     let mut guard = mgr.inner.write().unwrap();
     let Some(p) = guard.as_mut() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-    if *p.failed_attempts.get(&ip).unwrap_or(&0) >= 5 {
+    let ip = remote.ip();
+    // 5 wrong codes per device and 25 in total for one portal session.
+    if *p.failed_attempts.get(&ip).unwrap_or(&0) >= 5
+        || p.failed_attempts.values().sum::<u32>() >= 25
+    {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
 
@@ -281,18 +310,53 @@ async fn web_download_file(
     let Some(file_info) = file_opt else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(bytes) = tokio::fs::read(&file_info.local_path).await else {
+    let Ok(mut file) = std::fs::File::open(&file_info.local_path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(
-        header::CONTENT_DISPOSITION,
-        format!("attachment; filename=\"{}\"", file_info.name)
-            .parse()
-            .unwrap(),
-    );
-    (resp_headers, bytes).into_response()
+    // Stream in chunks so that large files are not loaded into memory.
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(4);
+    tokio::task::spawn_blocking(move || {
+        let mut buf = vec![0u8; 256 * 1024];
+        while let Ok(n) = file.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let frame = Frame::data(Bytes::copy_from_slice(&buf[..n]));
+            if tx.blocking_send(Ok(frame)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let response_headers = [
+        (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+        (header::CONTENT_LENGTH, len.to_string()),
+        (header::CONTENT_DISPOSITION, content_disposition(&file_info.name)),
+    ];
+    (response_headers, Body::new(ChannelBody { rx })).into_response()
+}
+
+/// Header values must be ASCII, so non-English names go in `filename*`.
+fn content_disposition(name: &str) -> String {
+    let fallback: String = name
+        .chars()
+        .map(|c| if (c.is_ascii_graphic() || c == ' ') && c != '"' && c != '\\' { c } else { '_' })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
 #[derive(Deserialize)]
@@ -319,17 +383,18 @@ async fn web_offer_upload(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let upload_id = uuid::Uuid::new_v4().to_string();
-    let (base_dir, auto_sort) = {
-        let cfg = mgr.config.read().unwrap();
-        (cfg.download_dir.clone(), cfg.auto_sort)
-    };
+    let base_dir = mgr.config.read().unwrap().download_dir.clone();
     let (part_path, journal_path) = part_paths(&base_dir, "web", &upload_id);
-    let mime = req.mime.unwrap_or_else(|| "application/octet-stream".into());
-    let final_dest = resolve_destination_path(&base_dir, auto_sort, &clean_rel, &mime);
+    let upload = Upload {
+        part_path,
+        journal_path,
+        rel_path: clean_rel,
+        mime: req.mime.unwrap_or_else(|| "application/octet-stream".into()),
+        size: req.size,
+    };
 
     if let Some(p) = mgr.inner.write().unwrap().as_mut() {
-        p.uploads
-            .insert(upload_id.clone(), (part_path, journal_path, final_dest, req.size));
+        p.uploads.insert(upload_id.clone(), upload);
     }
     Json(WebUploadOfferResp { id: upload_id }).into_response()
 }
@@ -349,23 +414,38 @@ async fn web_put_upload(
     if !mgr.verify_cookie(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let part_path = {
+    let upload = {
         let guard = mgr.inner.read().unwrap();
         let Some(entry) = guard.as_ref().and_then(|p| p.uploads.get(&id)) else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        entry.0.clone()
+        entry.clone()
     };
+    if q.offset > upload.size {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
 
-    let mut file = match open_part_for_offset(&part_path, q.offset) {
+    let mut file = match open_part_for_offset(&upload.part_path, q.offset) {
         Ok(f) => f,
         Err(_) => return StatusCode::INSUFFICIENT_STORAGE.into_response(),
     };
+    let mut written = q.offset;
     let mut stream = body.into_data_stream();
-    while let Some(Ok(frame)) = stream.frame().await {
+    while let Some(next) = stream.frame().await {
+        let Ok(frame) = next else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
         if let Some(bytes) = frame.data_ref() {
+            written += bytes.len() as u64;
+            if written > upload.size {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            }
             if write_all_to_part(&mut file, bytes).is_err() {
                 return StatusCode::INSUFFICIENT_STORAGE.into_response();
+            }
+            // A long upload must not trip the idle timeout.
+            if let Some(p) = mgr.inner.write().unwrap().as_mut() {
+                p.last_activity = Instant::now();
             }
         }
     }
@@ -393,23 +473,54 @@ async fn web_complete_upload(
         .as_mut()
         .and_then(|p| p.uploads.remove(&id));
 
-    let Some((part_path, journal_path, final_dest, expected_size)) = entry else {
+    let Some(upload) = entry else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let (base_dir, auto_sort) = {
+        let cfg = mgr.config.read().unwrap();
+        (cfg.download_dir.clone(), cfg.auto_sort)
+    };
 
-    if let Some(expected_hex) = req.sha256 {
-        if let Ok(h) = hash_prefix(&part_path, expected_size) {
-            let actual = hex::encode(h.finalize());
-            if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
-                cleanup_part_file(&part_path, &journal_path);
-                return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-            }
+    let result = tokio::task::spawn_blocking(move || {
+        let complete = std::fs::metadata(&upload.part_path)
+            .map(|m| m.len() == upload.size)
+            .unwrap_or(false);
+        let hash_ok = match &req.sha256 {
+            Some(expected) => hash_prefix(&upload.part_path, upload.size)
+                .map(|h| hex::encode(h.finalize()).eq_ignore_ascii_case(expected.trim()))
+                .unwrap_or(false),
+            None => true,
+        };
+        if !complete || !hash_ok {
+            cleanup_part_file(&upload.part_path, &upload.journal_path);
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
         }
-    }
+        // Chosen only now, so two files with the same name do not collide.
+        let dest = resolve_destination_path(&base_dir, auto_sort, &upload.rel_path, &upload.mime);
+        finalize_part_file(&upload.part_path, &upload.journal_path, &dest)
+            .map_err(|_| StatusCode::INSUFFICIENT_STORAGE)?;
+        Ok((dest, upload.size))
+    })
+    .await
+    .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR));
 
-    if finalize_part_file(&part_path, &journal_path, &final_dest).is_err() {
-        return StatusCode::INSUFFICIENT_STORAGE.into_response();
-    }
+    let (dest, size) = match result {
+        Ok(v) => v,
+        Err(status) => return status.into_response(),
+    };
+    mgr.history.record(HistoryEntry {
+        id: uuid::Uuid::new_v4().to_string(),
+        direction: "received".to_string(),
+        peer_name: "Web browser".to_string(),
+        file_name: dest
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        saved_path: dest.to_string_lossy().to_string(),
+        size,
+        timestamp_ms: now_ms(),
+        success: true,
+    });
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -434,27 +545,32 @@ async fn web_post_clipboard(
     if !mgr.verify_cookie(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match mgr.clipboard.prepare_outgoing(body.text) {
-        Ok(payload) => {
-            let _ = mgr.clipboard.accept_incoming(&payload);
-            StatusCode::NO_CONTENT.into_response()
-        }
+    match mgr.clipboard.set_from_web(&body.text) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => StatusCode::BAD_REQUEST.into_response(),
     }
 }
 
 pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
-    let ifaces = if_addrs::get_if_addrs().ok()?;
-    for iface in ifaces {
-        if iface.is_loopback() {
-            continue;
-        }
-        if let if_addrs::IfAddr::V4(v4) = iface.addr {
-            let octets = v4.ip.octets();
-            if octets[0] == 192 || octets[0] == 10 || (octets[0] == 172 && (16..=31).contains(&octets[1])) {
-                return Some(v4.ip);
-            }
-        }
-    }
-    None
+    // Ask Windows which address it would use to reach the network. Nothing is
+    // sent. This avoids picking a virtual adapter (VirtualBox, WSL, Hyper-V).
+    let routed = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("8.8.8.8:80")?;
+            s.local_addr()
+        })
+        .ok()
+        .and_then(|a| match a.ip() {
+            IpAddr::V4(v4) if v4.is_private() => Some(v4),
+            _ => None,
+        });
+    routed.or_else(|| {
+        if_addrs::get_if_addrs()
+            .ok()?
+            .into_iter()
+            .find_map(|iface| match iface.addr {
+                if_addrs::IfAddr::V4(v4) if v4.ip.is_private() => Some(v4.ip),
+                _ => None,
+            })
+    })
 }

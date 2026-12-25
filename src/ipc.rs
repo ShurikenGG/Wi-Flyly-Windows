@@ -86,12 +86,30 @@ pub enum IpcResponse {
     Err(String),
 }
 
+/// Like `send_ipc_request`, but treats an `Err` reply from the core as an error.
+pub fn send_ipc_command(req: &IpcRequest) -> Result<IpcResponse, String> {
+    match send_ipc_request(req)? {
+        IpcResponse::Err(e) => Err(e),
+        other => Ok(other),
+    }
+}
+
+fn open_pipe() -> std::io::Result<std::fs::File> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let mut attempts = 0;
+    loop {
+        match std::fs::OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 40 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            other => return other,
+        }
+    }
+}
+
 pub fn send_ipc_request(req: &IpcRequest) -> Result<IpcResponse, String> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(PIPE_NAME)
-        .map_err(|e| format!("Core daemon unreachable: {e}"))?;
+    let mut file = open_pipe().map_err(|e| format!("Core daemon unreachable: {e}"))?;
 
     let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
     line.push('\n');

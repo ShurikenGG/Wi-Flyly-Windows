@@ -29,9 +29,11 @@ use crate::pairing::PairingManager;
 use crate::server::{run_tls_server, AppServerState};
 use crate::transfer::{now_ms, TransferManager};
 use crate::web::WebPortalManager;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+
+const WINDOW_TITLE: &str = "Wi-Flyly — File Transfer";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -49,6 +51,10 @@ fn main() {
 
     // On-demand UI process: `wiflyly.exe --ui`
     if args.iter().any(|a| a == "--ui") {
+        if !platform::tray::acquire_single_instance("Local\\WiFlylyUi") {
+            platform::tray::focus_window(WINDOW_TITLE);
+            return;
+        }
         ensure_core_running();
         run_ui_window();
         return;
@@ -61,7 +67,7 @@ fn main() {
         return;
     }
 
-    run_core_daemon();
+    run_core_daemon(!args.iter().any(|a| a == "--background"));
 }
 
 fn ensure_core_running() {
@@ -69,7 +75,7 @@ fn ensure_core_running() {
         return;
     }
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).spawn();
+        let _ = std::process::Command::new(exe).arg("--background").spawn();
         for _ in 0..25 {
             std::thread::sleep(std::time::Duration::from_millis(100));
             if send_ipc_request(&IpcRequest::GetSnapshot).is_ok() {
@@ -87,7 +93,7 @@ fn run_ui_window() {
         ..Default::default()
     };
     let _ = eframe::run_native(
-        "Wi-Flyly",
+        WINDOW_TITLE,
         options,
         Box::new(|_cc| Ok(Box::new(ui::WiFlylyUiApp::default()))),
     );
@@ -107,15 +113,17 @@ struct CoreRuntime {
     pending_outgoing_pairs: RwLock<HashMap<String, String>>, // peer_id -> pair_id
 }
 
-fn run_core_daemon() {
+fn run_core_daemon(show_ui: bool) {
+    if !platform::tray::acquire_single_instance("Local\\WiFlylyCore") {
+        return;
+    }
     let config = Arc::new(RwLock::new(AppConfig::load()));
-    let download_dir = config.read().unwrap().download_dir.clone();
     let identity = DeviceIdentity::load_or_generate().expect("Identity initialization failed");
     let history = Arc::new(HistoryStore::load());
     let pairing = PairingManager::new();
     let transfers = TransferManager::new(config.clone(), history.clone());
     let clipboard = Arc::new(ClipboardGuard::new());
-    let portal = WebPortalManager::new(config.clone(), clipboard.clone());
+    let portal = WebPortalManager::new(config.clone(), clipboard.clone(), history.clone());
     let discovery = Arc::new(DiscoveryService::new(
         identity.device_id.clone(),
         config.clone(),
@@ -165,14 +173,88 @@ fn run_core_daemon() {
                 let _ = run_tls_server(srv_state).await;
             });
 
+            tokio::spawn(watch_events(rt_handle.clone()));
+
             run_named_pipe_server(rt_handle).await;
         });
     });
 
     // Spawn UI on initial launch so the user sees the app immediately
-    platform::tray::spawn_ui_process();
+    if show_ui {
+        platform::tray::spawn_ui_process();
+    }
 
-    platform::tray::run_tray_loop(download_dir, || {});
+    platform::tray::run_tray_loop(move || config.read().unwrap().download_dir.clone(), || {});
+}
+
+/// Once a second: show the window when something needs an answer, and send the
+/// clipboard to trusted devices if auto-sync is on.
+async fn watch_events(rt: Arc<CoreRuntime>) {
+    let mut announced: HashSet<String> = HashSet::new();
+    let mut syncing = false;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+        let mut waiting: HashSet<String> = rt
+            .pairing
+            .active_prompts()
+            .into_iter()
+            .map(|p| p.pair_id)
+            .collect();
+        waiting.extend(
+            rt.transfers
+                .active_snapshots()
+                .into_iter()
+                .filter(|t| t.direction == "incoming" && t.state == "pending")
+                .map(|t| t.transfer_id),
+        );
+        if waiting.difference(&announced).next().is_some() {
+            platform::tray::spawn_ui_process();
+        }
+        announced = waiting;
+
+        let (enabled, trusted) = {
+            let cfg = rt.config.read().unwrap();
+            let trusted: HashSet<String> = cfg.trusted_peers.keys().cloned().collect();
+            (cfg.clipboard_auto_sync, trusted)
+        };
+        if !enabled {
+            syncing = false;
+            continue;
+        }
+        let read = ClipboardGuard::read_system_text();
+        if !syncing {
+            // Do not send whatever was already there when sync was switched on.
+            rt.clipboard.changed(&read.unwrap_or_default());
+            syncing = true;
+            continue;
+        }
+        let Ok(text) = read else {
+            continue;
+        };
+        if text.is_empty() || !rt.clipboard.changed(&text) {
+            continue;
+        }
+        let Ok(payload) = rt.clipboard.prepare_outgoing(text) else {
+            continue;
+        };
+        let peers: Vec<_> = rt
+            .discovery
+            .peers
+            .read()
+            .unwrap()
+            .values()
+            .filter(|p| trusted.contains(&p.id))
+            .cloned()
+            .collect();
+        for peer in peers {
+            let client = rt.client.clone();
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                let _ = client.send_clipboard(peer.addr, peer.id, &payload).await;
+            });
+        }
+    }
 }
 
 async fn run_named_pipe_server(rt: Arc<CoreRuntime>) {
@@ -181,24 +263,31 @@ async fn run_named_pipe_server(rt: Arc<CoreRuntime>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::windows::named_pipe::ServerOptions;
 
-        let mut first = true;
-        loop {
-            let mut opts = ServerOptions::new();
-            opts.first_pipe_instance(first);
-            first = false;
+        let Ok(mut server) = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(PIPE_NAME)
+        else {
+            return;
+        };
 
-            let Ok(server) = opts.create(PIPE_NAME) else {
+        loop {
+            if server.connect().await.is_err() {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
-            };
-
-            if server.connect().await.is_err() {
-                continue;
             }
+            // Create the next instance first, so there is never a moment
+            // without a pipe for clients to open.
+            let next = loop {
+                match ServerOptions::new().create(PIPE_NAME) {
+                    Ok(s) => break s,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                }
+            };
+            let connected = std::mem::replace(&mut server, next);
 
             let rt_conn = rt.clone();
             tokio::spawn(async move {
-                let (reader, mut writer) = tokio::io::split(server);
+                let (reader, mut writer) = tokio::io::split(connected);
                 let mut lines = BufReader::new(reader).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let resp = match serde_json::from_str::<IpcRequest>(&line) {
@@ -213,13 +302,18 @@ async fn run_named_pipe_server(rt: Arc<CoreRuntime>) {
             });
         }
     }
+    #[cfg(not(windows))]
+    {
+        let _ = rt;
+    }
 }
 
 async fn handle_ipc(rt: Arc<CoreRuntime>, req: IpcRequest) -> IpcResponse {
     match req {
         IpcRequest::GetSnapshot => {
             let cfg = rt.config.read().unwrap().clone();
-            let peers_vec: Vec<_> = rt.discovery.peers.read().unwrap().values().cloned().collect();
+            let mut peers_vec: Vec<_> = rt.discovery.peers.read().unwrap().values().cloned().collect();
+            peers_vec.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
             let prompts_vec = rt.pairing.active_prompts();
             IpcResponse::Snapshot(CoreStateSnapshot {
                 own_id: rt.identity.device_id.clone(),
@@ -233,7 +327,12 @@ async fn handle_ipc(rt: Arc<CoreRuntime>, req: IpcRequest) -> IpcResponse {
             })
         }
         IpcRequest::StagePaths(paths) => {
-            rt.staged_paths.write().unwrap().extend(paths);
+            let mut staged = rt.staged_paths.write().unwrap();
+            for path in paths {
+                if !staged.contains(&path) {
+                    staged.push(path);
+                }
+            }
             IpcResponse::Ok
         }
         IpcRequest::ClearStagedPaths => {
@@ -371,13 +470,18 @@ async fn handle_ipc(rt: Arc<CoreRuntime>, req: IpcRequest) -> IpcResponse {
             }
         }
         IpcRequest::UpdateConfig(new_cfg) => {
+            let mut new_cfg = new_cfg;
+            let mut cfg = rt.config.write().unwrap();
+            // The window's copy may be stale; pairing owns this list.
+            new_cfg.trusted_peers = cfg.trusted_peers.clone();
             let _ = new_cfg.save();
-            *rt.config.write().unwrap() = new_cfg;
+            *cfg = new_cfg;
             IpcResponse::Ok
         }
         IpcRequest::RemoveTrustedPeer(id) => {
             let mut cfg = rt.config.write().unwrap();
             cfg.trusted_peers.remove(&id);
+            rt.pairing.revoke_session_peer(&id);
             let _ = cfg.save();
             IpcResponse::Ok
         }
@@ -386,7 +490,9 @@ async fn handle_ipc(rt: Arc<CoreRuntime>, req: IpcRequest) -> IpcResponse {
             share_paths,
         } => {
             if enable {
-                let _ = rt.portal.clone().start().await;
+                if let Err(e) = rt.portal.clone().start().await {
+                    return IpcResponse::Err(e);
+                }
                 rt.portal.set_shared_files(share_paths);
             } else {
                 rt.portal.stop();

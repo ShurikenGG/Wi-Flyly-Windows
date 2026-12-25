@@ -10,7 +10,7 @@ use crate::protocol::{
 };
 use crate::transfer::{open_part_for_offset, write_all_to_part, TransferManager};
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Extension, Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -100,6 +100,11 @@ pub async fn run_tls_server(state: AppServerState) -> Result<(), String> {
     }
 }
 
+/// A peer may only touch transfers that it created itself.
+fn may_access(state: &AppServerState, peer_id: &str, tid: &str) -> bool {
+    is_authorized(state, peer_id) && !state.transfers.owned_by_other(tid, peer_id)
+}
+
 fn build_router(state: AppServerState) -> Router {
     Router::new()
         .route("/v1/info", get(handle_info))
@@ -152,11 +157,12 @@ async fn handle_pair_start(
 
 async fn handle_pair_reveal(
     State(state): State<AppServerState>,
+    Extension(ctx): Extension<PeerContext>,
     Json(req): Json<PairRevealRequest>,
 ) -> Response {
     match state
         .pairing
-        .reveal_incoming(&req.pair_id, &req.nonce_a, &state.identity.device_id)
+        .reveal_incoming(&req.pair_id, &ctx.peer_id, &req.nonce_a, &state.identity.device_id)
     {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
@@ -168,36 +174,32 @@ async fn handle_pair_confirm(
     Extension(ctx): Extension<PeerContext>,
     Json(req): Json<PairConfirmRequest>,
 ) -> Response {
-    let peer_meta = state
+    match state
         .pairing
-        .active_prompts()
-        .into_iter()
-        .find(|p| p.pair_id == req.pair_id);
-
-    match state.pairing.wait_for_local_decision(&req.pair_id).await {
-        Ok((accepted, local_trust)) => {
+        .wait_for_local_decision(&req.pair_id, &ctx.peer_id)
+        .await
+    {
+        Ok((meta, accepted, local_trust)) => {
             if accepted {
                 state.pairing.approve_session_peer(ctx.peer_id.clone());
-                if req.trust || local_trust {
-                    if let Some(meta) = peer_meta {
-                        let mut cfg = state.config.write().unwrap();
-                        cfg.trusted_peers.insert(
-                            ctx.peer_id.clone(),
-                            TrustedPeer {
-                                id: ctx.peer_id,
-                                name: meta.peer_name,
-                                os: meta.peer_os,
-                                added_at_ms: crate::transfer::now_ms(),
-                            },
-                        );
-                        let _ = cfg.save();
-                    }
+                // Only the local user's choice decides whether we trust the peer.
+                if local_trust {
+                    let mut cfg = state.config.write().unwrap();
+                    cfg.trusted_peers.insert(
+                        ctx.peer_id.clone(),
+                        TrustedPeer {
+                            id: ctx.peer_id,
+                            name: meta.peer_name,
+                            os: meta.peer_os,
+                            added_at_ms: crate::transfer::now_ms(),
+                        },
+                    );
+                    let _ = cfg.save();
                 }
             }
             Json(PairConfirmResponse { accepted }).into_response()
         }
-        Err(_) => (StatusCode::REQUEST_TIMEOUT, Json(PairConfirmResponse { accepted: false }))
-            .into_response(),
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
     }
 }
 
@@ -236,7 +238,7 @@ async fn handle_get_transfer(
     Extension(ctx): Extension<PeerContext>,
     Path(tid): Path<String>,
 ) -> Response {
-    if !is_authorized(&state, &ctx.peer_id) {
+    if !may_access(&state, &ctx.peer_id, &tid) {
         return StatusCode::FORBIDDEN.into_response();
     }
     match state.transfers.get_incoming_state(&tid) {
@@ -252,10 +254,10 @@ async fn handle_put_file(
     Query(q): Query<OffsetQuery>,
     body: Body,
 ) -> Response {
-    if !is_authorized(&state, &ctx.peer_id) {
+    if !may_access(&state, &ctx.peer_id, &tid) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let (part_path, _total_size) = match state.transfers.prepare_chunk_write(&tid, &fid, q.offset) {
+    let (part_path, total_size) = match state.transfers.prepare_chunk_write(&tid, &fid, q.offset) {
         Ok(v) => v,
         Err(code) => return StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST).into_response(),
     };
@@ -265,12 +267,17 @@ async fn handle_put_file(
         Err(_) => return StatusCode::INSUFFICIENT_STORAGE.into_response(),
     };
 
+    let mut written = q.offset;
     let mut stream = body.into_data_stream();
     while let Some(chunk_res) = stream.frame().await {
         let Ok(frame) = chunk_res else {
             return StatusCode::BAD_REQUEST.into_response();
         };
         if let Some(bytes) = frame.data_ref() {
+            written += bytes.len() as u64;
+            if written > total_size {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            }
             if write_all_to_part(&mut file, bytes).is_err() {
                 return StatusCode::INSUFFICIENT_STORAGE.into_response();
             }
@@ -291,10 +298,17 @@ async fn handle_complete_file(
     Path((tid, fid)): Path<(String, String)>,
     Json(req): Json<FileCompleteRequest>,
 ) -> Response {
-    if !is_authorized(&state, &ctx.peer_id) {
+    if !may_access(&state, &ctx.peer_id, &tid) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match state.transfers.complete_incoming_file(&tid, &fid, &req.sha256) {
+    // Hashing a large file takes a while, so keep it off the async workers.
+    let transfers = state.transfers.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        transfers.complete_incoming_file(&tid, &fid, &req.sha256)
+    })
+    .await
+    .unwrap_or(Err(500));
+    match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(code) => StatusCode::from_u16(code).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY).into_response(),
     }
@@ -305,7 +319,7 @@ async fn handle_pause(
     Extension(ctx): Extension<PeerContext>,
     Path(tid): Path<String>,
 ) -> Response {
-    if !is_authorized(&state, &ctx.peer_id) {
+    if !may_access(&state, &ctx.peer_id, &tid) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if state.transfers.set_incoming_state(&tid, "paused") {
@@ -320,7 +334,7 @@ async fn handle_resume(
     Extension(ctx): Extension<PeerContext>,
     Path(tid): Path<String>,
 ) -> Response {
-    if !is_authorized(&state, &ctx.peer_id) {
+    if !may_access(&state, &ctx.peer_id, &tid) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if state.transfers.set_incoming_state(&tid, "accepted") {
@@ -335,7 +349,7 @@ async fn handle_delete_transfer(
     Extension(ctx): Extension<PeerContext>,
     Path(tid): Path<String>,
 ) -> Response {
-    if !is_authorized(&state, &ctx.peer_id) {
+    if !may_access(&state, &ctx.peer_id, &tid) {
         return StatusCode::FORBIDDEN.into_response();
     }
     state.transfers.cancel_incoming(&tid);

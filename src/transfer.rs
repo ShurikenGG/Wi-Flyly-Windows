@@ -46,7 +46,6 @@ pub struct IncomingTransferSession {
     pub file_order: Vec<String>,
     pub total_bytes: u64,
     pub transferred_bytes: u64,
-    pub started_at: Instant,
     pub window_start: Instant,
     pub window_bytes: u64,
     pub speed_bps: u64,
@@ -96,7 +95,17 @@ impl TransferManager {
         let mut already_done = 0u64;
         let mut offset_states = Vec::new();
 
+        if offer.files.is_empty() {
+            return Err("Offer contains no files".into());
+        }
+        if self.owned_by_other(&offer.transfer_id, &peer_id) {
+            return Err("Transfer id already in use".into());
+        }
+
         for f in offer.files {
+            if files.contains_key(&f.file_id) {
+                return Err("Duplicate file id".into());
+            }
             let clean_rel = sanitize_relative_path(&f.path)?;
             let (part_path, journal_path) = part_paths(&base_dir, &offer.transfer_id, &f.file_id);
 
@@ -106,6 +115,9 @@ impl TransferManager {
                     if let Ok(j) = serde_json::from_str::<PartJournal>(&raw) {
                         if j.expected_size == f.size && j.modified == f.modified {
                             resume_offset = prepare_resume_offset(&part_path).unwrap_or(0);
+                            if resume_offset > f.size {
+                                resume_offset = 0;
+                            }
                         } else {
                             cleanup_part_file(&part_path, &journal_path);
                         }
@@ -157,7 +169,6 @@ impl TransferManager {
             file_order,
             total_bytes,
             transferred_bytes: already_done,
-            started_at: Instant::now(),
             window_start: Instant::now(),
             window_bytes: 0,
             speed_bps: 0,
@@ -175,6 +186,14 @@ impl TransferManager {
                 files: offset_states,
             },
         ))
+    }
+
+    pub fn owned_by_other(&self, tid: &str, peer_id: &str) -> bool {
+        self.incoming
+            .read()
+            .unwrap()
+            .get(tid)
+            .is_some_and(|s| s.peer_id != peer_id)
     }
 
     pub fn get_incoming_state(&self, tid: &str) -> Option<TransferStateResponse> {
@@ -241,9 +260,6 @@ impl TransferManager {
         let Some(s) = map.get_mut(tid) else {
             return false;
         };
-        if s.state == "paused" || s.state == "rejected" {
-            return false;
-        }
         if let Some(f) = s.files.get_mut(fid) {
             f.offset += bytes_written;
         }
@@ -256,7 +272,8 @@ impl TransferManager {
             s.window_bytes = 0;
             s.window_start = Instant::now();
         }
-        true
+        // The bytes are already on disk, so they are counted even when pausing.
+        s.state == "accepted"
     }
 
     pub fn complete_incoming_file(
@@ -269,6 +286,12 @@ impl TransferManager {
             let map = self.incoming.read().unwrap();
             let s = map.get(tid).ok_or(404u16)?;
             let f = s.files.get(fid).ok_or(404u16)?;
+            if s.state != "accepted" && s.state != "paused" {
+                return Err(403);
+            }
+            if f.offset != f.meta.size {
+                return Err(409);
+            }
             (
                 f.part_path.clone(),
                 f.journal_path.clone(),
@@ -283,6 +306,11 @@ impl TransferManager {
         let actual_hex = hex::encode(hasher.finalize());
         if !actual_hex.eq_ignore_ascii_case(expected_sha256_hex.trim()) {
             cleanup_part_file(&part_path, &journal_path);
+            if let Some(s) = self.incoming.write().unwrap().get_mut(tid) {
+                if let Some(f) = s.files.get_mut(fid) {
+                    f.offset = 0;
+                }
+            }
             return Err(422);
         }
 
@@ -315,8 +343,9 @@ impl TransferManager {
             if let Some(f) = s.files.get_mut(fid) {
                 f.completed = true;
             }
+            // Finished transfers live on in History, not in the active list.
             if s.files.values().all(|f| f.completed) {
-                s.state = "completed".to_string();
+                map.remove(tid);
             }
         }
         Ok(())
@@ -331,7 +360,7 @@ impl TransferManager {
                 .filter_map(|id| s.files.get(id))
                 .find(|f| !f.completed)
                 .map(|f| f.meta.path.clone())
-                .unwrap_or_else(|| "Done".to_string());
+                .unwrap_or_default();
             let rem = s.total_bytes.saturating_sub(s.transferred_bytes);
             let eta = if s.speed_bps > 0 { rem / s.speed_bps } else { 0 };
             list.push(TransferProgressSnapshot {

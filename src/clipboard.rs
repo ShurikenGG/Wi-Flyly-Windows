@@ -8,14 +8,14 @@ pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 
 pub struct ClipboardGuard {
     recent_ids: RwLock<VecDeque<String>>,
-    recent_hashes: RwLock<VecDeque<String>>,
+    last_seen: RwLock<String>,
 }
 
 impl Default for ClipboardGuard {
     fn default() -> Self {
         Self {
             recent_ids: RwLock::new(VecDeque::with_capacity(32)),
-            recent_hashes: RwLock::new(VecDeque::with_capacity(32)),
+            last_seen: RwLock::new(String::new()),
         }
     }
 }
@@ -29,22 +29,37 @@ impl ClipboardGuard {
         if payload.text.len() > MAX_CLIPBOARD_BYTES {
             return Err("Clipboard text exceeds 256 KiB limit".into());
         }
-        let hash = hash_text(&payload.text);
-        let mut ids = self.recent_ids.write().unwrap();
-        let mut hashes = self.recent_hashes.write().unwrap();
-
-        if ids.contains(&payload.id) || hashes.contains(&hash) {
-            return Ok(false); // Deduplicated loop prevention
+        {
+            let mut ids = self.recent_ids.write().unwrap();
+            if ids.contains(&payload.id) {
+                return Ok(false); // Already handled
+            }
+            push_bounded(&mut ids, payload.id.clone(), 32);
         }
+        // Remember it so that auto-sync does not send it straight back.
+        self.changed(&payload.text);
 
-        push_bounded(&mut ids, payload.id.clone(), 32);
-        push_bounded(&mut hashes, hash, 32);
-
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            cb.set_text(payload.text.clone())
-                .map_err(|e| format!("Clipboard write failed: {e}"))?;
-        }
+        write_system_text(&payload.text)?;
         Ok(true)
+    }
+
+    /// Records the text and reports whether it differs from the last one seen.
+    pub fn changed(&self, text: &str) -> bool {
+        let hash = hash_text(text);
+        let mut last = self.last_seen.write().unwrap();
+        if *last == hash {
+            return false;
+        }
+        *last = hash;
+        true
+    }
+
+    /// Text typed into the web portal goes straight to this PC's clipboard.
+    pub fn set_from_web(&self, text: &str) -> Result<(), String> {
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            return Err("Clipboard text exceeds 256 KiB limit".into());
+        }
+        write_system_text(text)
     }
 
     pub fn prepare_outgoing(&self, text: String) -> Result<ClipboardPayload, String> {
@@ -55,10 +70,8 @@ impl ClipboardGuard {
             return Err("Clipboard exceeds 256 KiB".into());
         }
         let id = uuid::Uuid::new_v4().to_string();
-        let hash = hash_text(&text);
-
         push_bounded(&mut self.recent_ids.write().unwrap(), id.clone(), 32);
-        push_bounded(&mut self.recent_hashes.write().unwrap(), hash, 32);
+        self.changed(&text);
 
         let kind = if text.trim_start().starts_with("http://") || text.trim_start().starts_with("https://") {
             "url"
@@ -83,6 +96,12 @@ impl ClipboardGuard {
         let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
         cb.get_text().map_err(|e| e.to_string())
     }
+}
+
+fn write_system_text(text: &str) -> Result<(), String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    cb.set_text(text.to_string())
+        .map_err(|e| format!("Clipboard write failed: {e}"))
 }
 
 fn hash_text(s: &str) -> String {
