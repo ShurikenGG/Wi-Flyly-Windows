@@ -13,7 +13,54 @@ pub fn open_folder(path: &PathBuf) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
-pub fn run_tray_loop(download_dir: PathBuf, on_quit: impl Fn() + Send + 'static) {
+/// Returns false if another process already holds the named lock. The handle is
+/// kept open until this process exits.
+pub fn acquire_single_instance(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let wide = to_wide(name);
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+        !handle.is_null() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        true
+    }
+}
+
+/// Brings an already open window to the front.
+pub fn focus_window(title: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+        let wide = to_wide(title);
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+        if !hwnd.is_null() {
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+    }
+}
+
+#[cfg(windows)]
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn run_tray_loop(download_dir: impl Fn() -> PathBuf, on_quit: impl Fn() + Send + 'static) {
     let menu = Menu::new();
     let item_open = MenuItem::new("Open Wi-Flyly", true, None);
     let item_folder = MenuItem::new("Open Downloads Folder", true, None);
@@ -53,7 +100,7 @@ pub fn run_tray_loop(download_dir: PathBuf, on_quit: impl Fn() + Send + 'static)
                 if ev.id == open_id {
                     spawn_ui_process();
                 } else if ev.id == folder_id {
-                    open_folder(&download_dir);
+                    open_folder(&download_dir());
                 } else if ev.id == quit_id {
                     on_quit();
                     std::process::exit(0);
