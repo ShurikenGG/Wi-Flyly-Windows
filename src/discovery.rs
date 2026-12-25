@@ -228,7 +228,7 @@ fn bind_discovery_socket() -> Result<UdpSocket, String> {
     let _ = socket.join_multicast_v4(&MULTICAST_ADDR, &Ipv4Addr::UNSPECIFIED);
     if let Ok(ifaces) = get_if_addrs() {
         for iface in ifaces {
-            if let IfAddr::V4(v4) = iface.addr {
+            if let IfAddr::V4(ref v4) = iface.addr {
                 if !iface.is_loopback() {
                     let _ = socket.join_multicast_v4(&MULTICAST_ADDR, &v4.ip);
                 }
